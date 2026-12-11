@@ -54,8 +54,17 @@ export function messagingRoutes(ctx: RouterContext) {
             orderBy: { createdAt: "asc" },
           }),
         );
+        const baseEnabled = deps.messaging?.enabled ?? false;
+        const hasExternalConversations =
+          !baseEnabled &&
+          Boolean(
+            await deps.prisma.externalConversation?.findFirst({
+              where: { spaceId: context.actor.spaceId, userId: context.actor.userId },
+              select: { id: true },
+            }),
+          );
         return {
-          enabled: deps.messaging?.enabled ?? false,
+          enabled: baseEnabled || hasExternalConversations,
           providers: deps.messaging?.providers ?? [],
           addresses: deps.messaging?.addresses ?? {},
           openSignup: deps.messaging?.openSignup ?? false,
@@ -170,6 +179,16 @@ export function messagingRoutes(ctx: RouterContext) {
         poll: authed.messaging.chatTools.poll.handler(async ({ context, input }) => {
           if (!deps.chatTools) throw new ORPCError("BAD_REQUEST");
           return chatToolCall(() => deps.chatTools!.poll(context.actor, input.loginId, input.pin));
+        }),
+        connect: authed.messaging.chatTools.connect.handler(async ({ context, input }) => {
+          if (!deps.chatTools) throw new ORPCError("BAD_REQUEST");
+          return chatToolCall(() => deps.chatTools!.connect(context.actor, input));
+        }),
+        linkCode: authed.messaging.chatTools.linkCode.handler(async ({ context, input }) => {
+          if (!deps.chatTools) throw new ORPCError("BAD_REQUEST");
+          return chatToolCall(() =>
+            deps.chatTools!.issueLinkCode(context.actor, input.botId, input.provider),
+          );
         }),
         unlink: authed.messaging.chatTools.unlink.handler(async ({ context, input }) => {
           if (!deps.chatTools) throw new ORPCError("BAD_REQUEST");
@@ -404,6 +423,8 @@ function chatToolMessage(code: PersonalChatError["code"]): string {
       return "That link expired. Start again.";
     case "not_found":
       return "No linked chat app.";
+    case "invalid_credentials":
+      return "Invalid app credentials.";
     default:
       return "Couldn't link the chat app.";
   }

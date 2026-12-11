@@ -1,8 +1,13 @@
 import type { SecretStore } from "@botcamp/adapter-kit";
 import type { PrismaClient } from "@botcamp/db";
 import { describe, expect, it, vi } from "vitest";
-import { PersonalChatBridge, PersonalChatError, personalChatThreadId } from "./bridge.js";
-import type { FeishuClient, FeishuLogin, FeishuSession } from "./feishu.js";
+import {
+  feishuGroupThreadId,
+  PersonalChatBridge,
+  PersonalChatError,
+  personalChatThreadId,
+} from "./bridge.js";
+import type { FeishuClient, FeishuInbound, FeishuLogin, FeishuSession } from "./feishu.js";
 import { FeishuProtocolError } from "./feishu.js";
 import type { IlinkClient, IlinkSession } from "./ilink.js";
 
@@ -26,6 +31,7 @@ function stores() {
           name: "Ada",
         }),
       ),
+      findUnique: vi.fn(async () => ({ name: "Ada" })),
     },
     chatToolLink: {
       findFirst: vi.fn(
@@ -36,20 +42,49 @@ function stores() {
           ciphertext?: string;
           provider?: string;
           accountId?: string;
+          address?: string;
+          spaceId?: string;
+          userId?: string;
+          botId?: string;
         } | null> => null,
       ),
+      findUnique: vi.fn(async () => null as { id: string } | null),
       findMany: vi.fn(
-        async (): Promise<Array<{ provider: string; address: string; botId: string }>> => [],
+        async (): Promise<
+          Array<{
+            id?: string;
+            provider: string;
+            accountId?: string;
+            address: string;
+            botId: string;
+          }>
+        > => [],
       ),
       create: vi.fn(async (args: { data: unknown }) => {
         created.push(args.data);
         return args.data;
       }),
+      updateMany: vi.fn(async () => ({ count: 1 })),
       delete: vi.fn(async () => ({})),
     },
     messagingIdentity: {
       findFirst: vi.fn(async (): Promise<{ id: string } | null> => null),
       create: vi.fn(async () => ({ id: "identity-1" })),
+      deleteMany: vi.fn(async () => ({ count: 1 })),
+    },
+    messagingLinkCode: {
+      create: vi.fn(async (args: { data: { code: string; expiresAt: Date } }) => args.data),
+      findUnique: vi.fn(
+        async () =>
+          null as {
+            id: string;
+            code: string;
+            botId: string;
+            userId: string;
+            spaceId: string;
+            expiresAt: Date;
+          } | null,
+      ),
       deleteMany: vi.fn(async () => ({ count: 1 })),
     },
     chatToolLogin: {
@@ -60,6 +95,7 @@ function stores() {
       updateMany: vi.fn(async () => ({ count: 1 })),
       create: vi.fn(),
     },
+    $queryRaw: vi.fn(async () => []),
     $transaction: vi.fn(async (run: (tx: unknown) => Promise<void>) => run(prisma)),
   };
   const secrets = {
@@ -375,6 +411,225 @@ describe("one bot, one Feishu", () => {
       "ou_user",
       "hello",
     );
+  });
+
+  it("connects an existing Feishu app by credentials and issues a DM link code", async () => {
+    const { prisma, secrets, created } = stores();
+    const verify = vi.fn(async () => ({
+      ...feishuSession,
+      userOpenId: "",
+      requireLinkCode: true,
+    }));
+    const result = await bridge(prisma, secrets, {}, { verify }).connect(actor, {
+      botId: "bot-1",
+      provider: "feishu",
+      appId: feishuSession.appId,
+      appSecret: "secret",
+    });
+    expect(verify).toHaveBeenCalledWith(feishuSession.appId, "secret");
+    expect(result.link).toEqual({
+      provider: "feishu",
+      address: feishuSession.appId,
+      botId: "bot-1",
+      dmLinked: false,
+    });
+    expect(result.linkCode).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    expect(created).toEqual([
+      expect.objectContaining({
+        provider: "feishu",
+        accountId: feishuSession.appId,
+        address: feishuSession.appId,
+        botId: "bot-1",
+      }),
+    ]);
+    expect(prisma.messagingIdentity.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid Feishu app credentials", async () => {
+    const { prisma, secrets } = stores();
+    const verify = vi.fn(async () => {
+      throw new FeishuProtocolError("bad creds");
+    });
+    await expect(
+      bridge(prisma, secrets, {}, { verify }).connect(actor, {
+        botId: "bot-1",
+        provider: "feishu",
+        appId: feishuSession.appId,
+        appSecret: "wrong",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_credentials" });
+    expect(prisma.chatToolLink.create).not.toHaveBeenCalled();
+  });
+
+  it("sends group replies to chat_id and routes inbound group mentions as team chat", async () => {
+    const { prisma, secrets } = stores();
+    prisma.chatToolLink.findFirst.mockResolvedValue({
+      id: "link-1",
+      ciphertext: "secret",
+      provider: "feishu",
+      accountId: feishuSession.appId,
+      address: feishuSession.appId,
+      spaceId: actor.spaceId,
+      userId: actor.userId,
+      botId: "bot-1",
+    });
+    secrets.load.mockResolvedValue(JSON.stringify(feishuSession));
+    const sendText = vi.fn(async () => "om_group_out");
+    const subject = bridge(
+      prisma,
+      secrets,
+      {},
+      {
+        sendText,
+        chatName: vi.fn(async () => "Ops Room"),
+        userName: vi.fn(async () => "Alex"),
+      },
+    );
+    await expect(
+      subject.send(feishuGroupThreadId(feishuSession.appId, "oc_room_1"), "hello room"),
+    ).resolves.toEqual({ handle: "om_group_out" });
+    expect(sendText).toHaveBeenCalledWith(
+      expect.objectContaining({ appId: feishuSession.appId }),
+      "oc_room_1",
+      "hello room",
+      "chat_id",
+    );
+
+    const received: unknown[] = [];
+    subject.onInbound(async (event) => {
+      received.push(event);
+    });
+    const inbound: FeishuInbound = {
+      handle: "om_in_1",
+      from: "ou_coworker",
+      text: "@Ada status?",
+      chatType: "group",
+      chatId: "oc_room_1",
+      mentionsBot: true,
+      senderIsBot: false,
+    };
+    await (
+      subject as unknown as {
+        acceptFeishu: (
+          link: {
+            id: string;
+            ciphertext: string;
+            spaceId: string;
+            userId: string;
+            botId: string;
+            accountId: string;
+          },
+          session: FeishuSession,
+          message: FeishuInbound,
+        ) => Promise<void>;
+      }
+    ).acceptFeishu(
+      {
+        id: "link-1",
+        ciphertext: "secret",
+        spaceId: actor.spaceId,
+        userId: actor.userId,
+        botId: "bot-1",
+        accountId: feishuSession.appId,
+      },
+      feishuSession,
+      inbound,
+    );
+    expect(received).toEqual([
+      expect.objectContaining({
+        type: "message",
+        provider: "feishu",
+        handle: "om_in_1",
+        threadId: `feishu:${feishuSession.appId}:chat:oc_room_1`,
+        isDirect: false,
+        from: "ou_coworker",
+        fromLabel: "Alex",
+        channelName: "Ops Room",
+        mentionsBot: true,
+        kind: "mention",
+        workspaceId: feishuSession.appId,
+        installationId: "link-1",
+        installationSpaceId: actor.spaceId,
+        installationBotId: "bot-1",
+        conversationKey: "link-1:feishu:chat:oc_room_1",
+        replyThreadId: null,
+      }),
+    ]);
+  });
+
+  it("ignores unverified DMs on credential-linked apps until a valid link code is sent", async () => {
+    const { prisma, secrets } = stores();
+    const sendText = vi.fn(async () => "om_confirm");
+    const subject = bridge(prisma, secrets, {}, { sendText });
+    const received: unknown[] = [];
+    subject.onInbound(async (event) => {
+      received.push(event);
+    });
+    const link = {
+      id: "link-1",
+      ciphertext: "secret",
+      spaceId: actor.spaceId,
+      userId: actor.userId,
+      botId: "bot-1",
+      accountId: feishuSession.appId,
+    };
+    const credSession: FeishuSession = {
+      ...feishuSession,
+      userOpenId: "",
+      requireLinkCode: true,
+    };
+    const accept = (
+      subject as unknown as {
+        acceptFeishu: (l: typeof link, s: FeishuSession, m: FeishuInbound) => Promise<void>;
+      }
+    ).acceptFeishu.bind(subject);
+
+    // Random DM from someone else is ignored and does not bind the owner.
+    await accept(link, credSession, {
+      handle: "om_stranger",
+      from: "ou_stranger",
+      text: "hi there",
+      chatType: "p2p",
+      chatId: "oc_dm_1",
+      mentionsBot: true,
+      senderIsBot: false,
+    });
+    expect(prisma.messagingIdentity.create).not.toHaveBeenCalled();
+    expect(received).toHaveLength(0);
+
+    // Owner sends the valid link code and binds their DM identity.
+    prisma.messagingLinkCode.findUnique.mockResolvedValue({
+      id: "code-1",
+      code: "ABCD1234",
+      botId: "bot-1",
+      userId: actor.userId,
+      spaceId: actor.spaceId,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await accept(link, credSession, {
+      handle: "om_code",
+      from: "ou_owner",
+      text: "ABCD-1234",
+      chatType: "p2p",
+      chatId: "oc_dm_2",
+      mentionsBot: true,
+      senderIsBot: false,
+    });
+    expect(prisma.messagingIdentity.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        provider: "feishu",
+        address: "ou_owner",
+        botId: "bot-1",
+      }),
+    });
+    expect(credSession.userOpenId).toBe("ou_owner");
+    expect(credSession.requireLinkCode).toBeUndefined();
+    expect(sendText).toHaveBeenCalledWith(
+      expect.objectContaining({ userOpenId: "ou_owner" }),
+      "ou_owner",
+      'Linked. Messages here now reach "Ada".',
+    );
+    expect(received).toHaveLength(0);
   });
 });
 

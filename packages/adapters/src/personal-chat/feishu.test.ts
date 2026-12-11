@@ -5,6 +5,7 @@ import {
   decodeFeishuAddons,
   FeishuProtocolError,
   readFeishuDirectMessage,
+  readFeishuMessage,
 } from "./feishu.js";
 
 const sdk = vi.hoisted(() => ({
@@ -379,5 +380,122 @@ describe("feishu messages", () => {
         async () => undefined,
       ),
     ).rejects.toBeInstanceOf(FeishuProtocolError);
+  });
+
+  it("verifies existing credentials on Feishu or falls back to Lark", async () => {
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      urls.push(url);
+      if (url.startsWith("https://open.feishu.cn/")) {
+        return jsonResponse({ code: 10003, msg: "invalid app" });
+      }
+      if (url.endsWith("/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-lark", expire: 7200 });
+      }
+      return jsonResponse({ code: 0, bot: { open_id: "ou_lark_bot" } });
+    });
+    const verified = await createFeishuClient(fetchImpl as typeof fetch).verify(
+      session.appId,
+      "secret-2",
+    );
+    expect(verified).toEqual({
+      kind: "feishu",
+      appId: session.appId,
+      appSecret: "secret-2",
+      openBase: "https://open.larksuite.com",
+      botOpenId: "ou_lark_bot",
+      userOpenId: "",
+      requireLinkCode: true,
+    });
+    expect(urls).toEqual([
+      "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+      "https://open.larksuite.com/open-apis/auth/v3/tenant_access_token/internal",
+      "https://open.larksuite.com/open-apis/bot/v3/info",
+    ]);
+  });
+
+  it("rejects malformed or invalid existing credentials", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ code: 10003, msg: "invalid" }));
+    const client = createFeishuClient(fetchImpl as typeof fetch);
+    await expect(client.verify("bad-id", "secret")).rejects.toBeInstanceOf(FeishuProtocolError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await expect(client.verify(session.appId, "wrong")).rejects.toBeInstanceOf(FeishuProtocolError);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("parses group messages, distinguishes bot mentions, and drops self-messages", () => {
+    const base = {
+      sender: { sender_type: "user", sender_id: { open_id: "ou_coworker" } },
+      message: {
+        message_id: "om_group_1",
+        chat_id: "oc_room_1",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "@_user_1 check balance" }),
+        mentions: [{ key: "@_user_1", name: "Helper", id: { open_id: "ou_bot" } }],
+      },
+    };
+    expect(readFeishuMessage(base, "ou_user", "ou_bot")).toEqual({
+      handle: "om_group_1",
+      from: "ou_coworker",
+      text: "@Helper check balance",
+      chatType: "group",
+      chatId: "oc_room_1",
+      mentionsBot: true,
+      senderIsBot: false,
+    });
+    expect(
+      readFeishuMessage(
+        {
+          ...base,
+          message: {
+            ...base.message,
+            mentions: [{ key: "@_user_1", name: "Colleague", id: { open_id: "ou_someone" } }],
+          },
+        },
+        "ou_user",
+        "ou_bot",
+      ),
+    ).toMatchObject({ mentionsBot: false, chatId: "oc_room_1", chatType: "group" });
+    expect(
+      readFeishuMessage(
+        { ...base, sender: { sender_type: "bot", sender_id: { open_id: "ou_bot" } } },
+        "ou_user",
+        "ou_bot",
+      ),
+    ).toBeNull();
+  });
+
+  it("sends group replies with receive_id_type=chat_id and caches chat/user names", async () => {
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "t-group", expire: 7200 });
+      }
+      if (url.includes("/im/v1/messages?")) {
+        expect(url).toBe("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id");
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          receive_id: "oc_room_1",
+          msg_type: "text",
+        });
+        return jsonResponse({ code: 0, data: { message_id: "om_group_reply" } });
+      }
+      if (url.includes("/im/v1/chats/oc_room_1")) {
+        return jsonResponse({ code: 0, data: { name: "Ops Room" } });
+      }
+      if (url.includes("/contact/v3/users/ou_coworker")) {
+        return jsonResponse({ code: 0, data: { user: { name: "Alex" } } });
+      }
+      return jsonResponse({ code: 1 });
+    });
+    const client = createFeishuClient(fetchImpl as typeof fetch);
+    await expect(client.sendText(session, "oc_room_1", "done", "chat_id")).resolves.toBe(
+      "om_group_reply",
+    );
+    await expect(client.chatName?.(session, "oc_room_1")).resolves.toBe("Ops Room");
+    await expect(client.chatName?.(session, "oc_room_1")).resolves.toBe("Ops Room");
+    await expect(client.userName?.(session, "ou_coworker")).resolves.toBe("Alex");
+    await expect(client.userName?.(session, "ou_coworker")).resolves.toBe("Alex");
+    // 1 token + 1 send + 1 chat lookup + 1 user lookup (subsequent lookups hit cache)
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
   });
 });

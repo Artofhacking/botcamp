@@ -72,6 +72,7 @@ import {
   ByokIntervalSchema,
   CapabilityInstallSchema,
   ChatAlertSchema,
+  ChatToolConnectResultSchema,
   ChatToolLinkSchema,
   ChatToolPollSchema,
   CONNECTION_LABEL_MAX_LENGTH,
@@ -1228,7 +1229,7 @@ export const appContract = {
         .output(MessagingLinkedIdentitySchema),
       unlink: oc.input(z.object({ identityId: Id })).output(z.object({ ok: z.literal(true) })),
     },
-    /** QR link for a bot. WeChat is the primary bot's; any bot can link its own Feishu. One row per channel; provider selects which one to remove. */
+    /** QR or credential link for a bot. One row per channel; provider selects which one to remove. */
     chatTools: {
       list: oc.input(z.object({ botId: Id })).output(z.array(ChatToolLinkSchema)),
       start: oc.input(z.object({ botId: Id, provider: z.string().trim().min(1).max(64) })).output(
@@ -1243,6 +1244,19 @@ export const appContract = {
       poll: oc
         .input(z.object({ loginId: z.string().min(1).max(64), pin: z.string().max(8).optional() }))
         .output(ChatToolPollSchema),
+      connect: oc
+        .input(
+          z.object({
+            botId: Id,
+            provider: z.string().trim().min(1).max(64),
+            appId: z.string().trim().min(1).max(128),
+            appSecret: z.string().trim().min(1).max(256),
+          }),
+        )
+        .output(ChatToolConnectResultSchema),
+      linkCode: oc
+        .input(z.object({ botId: Id, provider: z.string().trim().min(1).max(64) }))
+        .output(z.object({ code: z.string(), expiresAt: z.string() })),
       unlink: oc
         .input(z.object({ botId: Id, provider: z.string().trim().min(1).max(64).optional() }))
         .output(z.object({ ok: z.literal(true) })),

@@ -1,4 +1,9 @@
-import { linkableChatApps, linkableChatAppsFor, messagingProviderName } from "@botcamp/core";
+import {
+  credentialLinkableChatApps,
+  linkableChatApps,
+  linkableChatAppsFor,
+  messagingProviderName,
+} from "@botcamp/core";
 import {
   Button,
   buttonVariants,
@@ -17,7 +22,7 @@ import { useEffect, useRef, useState } from "react";
 import { rpc } from "../../lib/rpc";
 import { errorText } from "../../lib/user-error";
 
-type ChatToolRow = { provider: string; address: string; botId: string };
+type ChatToolRow = { provider: string; address: string; botId: string; dmLinked?: boolean };
 
 function mergeLink(current: ChatToolRow[] | null, link: ChatToolRow): ChatToolRow[] {
   const rest = (current ?? []).filter((row) => row.provider !== link.provider);
@@ -82,8 +87,11 @@ export function ChatToolLink({ botId, isPrimary }: { botId: string; isPrimary?: 
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
-  const [step, setStep] = useState<"choose" | "code">("choose");
+  const [step, setStep] = useState<"choose" | "code" | "credentials" | "dm_code">("choose");
   const [provider, setProvider] = useState("");
+  const [appId, setAppId] = useState("");
+  const [appSecret, setAppSecret] = useState("");
+  const [dmCode, setDmCode] = useState<string | null>(null);
   const copy = useRef({ expired: "", already: "" });
   copy.current = { expired: t`The code expired`, already: t`Already linked` };
 
@@ -193,8 +201,68 @@ export function ChatToolLink({ botId, isPrimary }: { botId: string; isPrimary?: 
     setUrl(null);
     setNeedPin(false);
     setPin("");
+    setAppId("");
+    setAppSecret("");
+    setDmCode(null);
     setError(null);
     setStep("choose");
+  }
+
+  function openCredentials() {
+    setLoginId(null);
+    setImage(null);
+    setUrl(null);
+    setNeedPin(false);
+    setPin("");
+    setError(null);
+    setStep("credentials");
+  }
+
+  async function submitCredentials(event: FormEvent) {
+    event.preventDefault();
+    const id = appId.trim();
+    const secret = appSecret.trim();
+    if (!provider || !id || !secret) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await rpc.messaging.chatTools.connect({
+        botId,
+        provider,
+        appId: id,
+        appSecret: secret,
+      });
+      setRows((current) => mergeLink(current, result.link));
+      setAppId("");
+      setAppSecret("");
+      if (result.linkCode) {
+        setDmCode(result.linkCode);
+        setStep("dm_code");
+      } else {
+        setStep("choose");
+        setOpen(false);
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function showDmCode(id: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      const issued = await rpc.messaging.chatTools.linkCode({ botId, provider: id });
+      setProvider(id);
+      setDmCode(issued.code);
+      setStep("dm_code");
+      setOpen(true);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function submitPin(event: FormEvent) {
@@ -243,7 +311,8 @@ export function ChatToolLink({ botId, isPrimary }: { botId: string; isPrimary?: 
     }
   }
 
-  const title = step === "code" && provider ? messagingProviderName(provider) : undefined;
+  const title = step !== "choose" && provider ? messagingProviderName(provider) : undefined;
+  const canUseCredentials = Boolean(provider && credentialLinkableChatApps().includes(provider));
 
   return (
     <div data-testid="chat-tool-link" className="overflow-hidden rounded-xl bg-muted/50 px-4">
@@ -259,6 +328,7 @@ export function ChatToolLink({ botId, isPrimary }: { botId: string; isPrimary?: 
             disabled={busy || rows === null}
             onClick={() => {
               setError(null);
+              setDmCode(null);
               setStep(loginId ? "code" : "choose");
               setOpen(true);
             }}
@@ -274,25 +344,50 @@ export function ChatToolLink({ botId, isPrimary }: { botId: string; isPrimary?: 
           className="flex min-h-12 items-center justify-between gap-3 border-t border-border text-sm"
         >
           <span>{messagingProviderName(row.provider)}</span>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void unlink(row.provider)}
-          >
-            <Trans>Unlink</Trans>
-          </Button>
+          <div className="flex items-center gap-2">
+            {row.dmLinked === false ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => void showDmCode(row.provider)}
+              >
+                <Trans>Link DMs</Trans>
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void unlink(row.provider)}
+            >
+              <Trans>Unlink</Trans>
+            </Button>
+          </div>
         </div>
       ))}
       {error && !open ? (
         <p className="border-t border-border py-3 text-sm text-destructive">{error}</p>
       ) : null}
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          if (!next) {
+            setAppId("");
+            setAppSecret("");
+            setDmCode(null);
+            setError(null);
+            if (step !== "code") setStep("choose");
+          }
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <div className="flex items-center gap-2">
-              {step === "code" ? (
+              {step === "code" || step === "credentials" ? (
                 <Button
                   type="button"
                   variant="ghost"
@@ -333,6 +428,43 @@ export function ChatToolLink({ botId, isPrimary }: { botId: string; isPrimary?: 
                 );
               })}
             </div>
+          ) : step === "credentials" ? (
+            <form className="grid gap-3" onSubmit={(event) => void submitCredentials(event)}>
+              <Input
+                aria-label={t`App ID`}
+                placeholder={t`App ID`}
+                autoComplete="off"
+                value={appId}
+                onChange={(event) => setAppId(event.target.value)}
+              />
+              <Input
+                type="password"
+                aria-label={t`App Secret`}
+                placeholder={t`App Secret`}
+                autoComplete="off"
+                value={appSecret}
+                onChange={(event) => setAppSecret(event.target.value)}
+              />
+              <Button type="submit" disabled={busy || !appId.trim() || !appSecret.trim()}>
+                <Trans>Link</Trans>
+              </Button>
+            </form>
+          ) : step === "dm_code" ? (
+            <div className="grid gap-3 text-center">
+              {dmCode ? (
+                <p className="rounded-xl bg-muted/50 py-3 font-mono text-lg tracking-wider">
+                  {dmCode}
+                </p>
+              ) : null}
+              <p className="text-sm text-muted-foreground">
+                <Trans>
+                  Group chats work now. Send this code in a direct message to also link DMs.
+                </Trans>
+              </p>
+              <Button type="button" onClick={() => setOpen(false)}>
+                <Trans>Done</Trans>
+              </Button>
+            </div>
           ) : (
             <div className="flex flex-col items-center gap-3">
               {src ? (
@@ -353,6 +485,11 @@ export function ChatToolLink({ botId, isPrimary }: { botId: string; isPrimary?: 
                 >
                   <Trans>Open in browser</Trans>
                 </a>
+              ) : null}
+              {canUseCredentials ? (
+                <Button type="button" variant="link" size="sm" onClick={openCredentials}>
+                  <Trans>Use existing app</Trans>
+                </Button>
               ) : null}
               {needPin ? (
                 <form

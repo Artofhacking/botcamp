@@ -21,6 +21,20 @@ vi.mock("../../lib/rpc", () => {
         list: vi.fn(async () => []),
         start: vi.fn(async () => ({ loginId: "login-1", image: "", expiresAt: "" })),
         poll: vi.fn(async () => ({ status: "wait" })),
+        connect: vi.fn(async () => ({
+          link: {
+            provider: "feishu",
+            address: "cli_a1b2c3d4e5f67890",
+            botId: "bot-1",
+            dmLinked: false,
+          },
+          linkCode: "ABCD-1234",
+          linkCodeExpiresAt: "2026-12-12T00:00:00.000Z",
+        })),
+        linkCode: vi.fn(async () => ({
+          code: "WXYZ-5678",
+          expiresAt: "2026-12-12T00:00:00.000Z",
+        })),
         unlink: vi.fn(async () => ({ ok: true })),
       },
     },
@@ -280,6 +294,19 @@ it("lists WeChat disabled and Feishu on a bot that is not primary, then opens it
   );
   expect(browser?.getAttribute("href")).toBe("https://open.feishu.cn/page/cli?user_code=abc");
   expect(browser?.getAttribute("target")).toBe("_blank");
+
+  const useExisting = [...container.querySelectorAll("button")].find(
+    (button) => button.textContent === "Use existing app",
+  );
+  expect(useExisting).toBeDefined();
+  await act(async () => useExisting?.click());
+  await flush();
+  const appIdInput = container.querySelector<HTMLInputElement>('input[aria-label="App ID"]');
+  const appSecretInput = container.querySelector<HTMLInputElement>(
+    'input[aria-label="App Secret"]',
+  );
+  expect(appIdInput).not.toBeNull();
+  expect(appSecretInput).not.toBeNull();
 });
 
 it("links a chat app from the primary bot", async () => {

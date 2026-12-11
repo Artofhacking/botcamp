@@ -582,6 +582,16 @@ describeWithDatabase("API authorization and resource isolation", () => {
       ["messaging/chatTools/list", { botId: "missing-bot" }],
       ["messaging/chatTools/start", { botId: "missing-bot", provider: "weixin" }],
       ["messaging/chatTools/poll", { loginId: "missing-login" }],
+      [
+        "messaging/chatTools/connect",
+        {
+          botId: "missing-bot",
+          provider: "feishu",
+          appId: "cli_0000000000000000",
+          appSecret: "secret",
+        },
+      ],
+      ["messaging/chatTools/linkCode", { botId: "missing-bot", provider: "feishu" }],
       ["messaging/chatTools/unlink", { botId: "missing-bot" }],
     ]);
 

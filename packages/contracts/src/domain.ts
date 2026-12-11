@@ -1389,8 +1389,18 @@ export const ChatToolLinkSchema = z.object({
   provider: z.string(),
   address: z.string(),
   botId: Id,
+  /** False when the bot is connected by app credentials and direct messages are not verified yet. */
+  dmLinked: z.boolean().optional(),
 });
 export type ChatToolLink = z.infer<typeof ChatToolLinkSchema>;
+
+export const ChatToolConnectResultSchema = z.object({
+  link: ChatToolLinkSchema,
+  /** One-time code the owner can send in a direct message to also bind personal DMs. */
+  linkCode: z.string().optional(),
+  linkCodeExpiresAt: z.string().optional(),
+});
+export type ChatToolConnectResult = z.infer<typeof ChatToolConnectResultSchema>;
 
 export const ChatToolPollSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("wait") }),

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  credentialLinkableChatApps,
   linkableChatApps,
   linkableChatAppsFor,
   messagingConnectOptions,
@@ -17,6 +18,7 @@ describe("messaging provider labels", () => {
     expect(linkableChatApps()).toEqual(["weixin", "feishu"]);
     expect(linkableChatAppsFor(true)).toEqual(["weixin", "feishu"]);
     expect(linkableChatAppsFor(false)).toEqual(["feishu"]);
+    expect(credentialLinkableChatApps()).toEqual(["feishu"]);
     expect(messagingProviderName("teams")).toBe("teams");
   });
 

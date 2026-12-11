@@ -108,8 +108,11 @@ export interface RouterDeps {
   artifacts: ArtifactStore;
   dataDir: string;
   messagingInstallations?: MessagingInstallations;
-  /** QR linking for a bot's own chat apps. Absent in tests that replace the chat surface. */
-  chatTools?: Pick<PersonalChatBridge, "list" | "start" | "poll" | "unlink">;
+  /** QR or credential linking for a bot's own chat apps. Absent in tests that replace the chat surface. */
+  chatTools?: Pick<
+    PersonalChatBridge,
+    "list" | "start" | "poll" | "connect" | "issueLinkCode" | "unlink"
+  >;
   messaging?: {
     enabled: boolean;
     providers: string[];

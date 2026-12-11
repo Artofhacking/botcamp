@@ -380,6 +380,10 @@ describe("messaging.chatTools", () => {
             throw new PersonalChatError("not_primary");
           },
           poll: async () => ({ status: "wait" as const }),
+          connect: async () => {
+            throw new PersonalChatError("invalid_credentials");
+          },
+          issueLinkCode: async () => ({ code: "ABCD-1234", expiresAt: "2026-12-12T00:00:00.000Z" }),
           unlink: async () => undefined,
         },
       }),
@@ -391,6 +395,25 @@ describe("messaging.chatTools", () => {
     expect(response.status).toBe(400);
     const body = (await response.json()) as { json?: { message?: string } };
     expect(body.json?.message).toBe("Only the primary bot can link WeChat.");
+
+    const invalid = await call(handler, actor, "messaging/chatTools/connect", {
+      botId: "bot-1",
+      provider: "feishu",
+      appId: "cli_a1b2c3d4e5f67890",
+      appSecret: "wrong",
+    });
+    expect(invalid.status).toBe(400);
+    const invalidBody = (await invalid.json()) as { json?: { message?: string } };
+    expect(invalidBody.json?.message).toBe("Invalid app credentials.");
+
+    const code = await call(handler, actor, "messaging/chatTools/linkCode", {
+      botId: "bot-1",
+      provider: "feishu",
+    });
+    expect(code.status).toBe(200);
+    await expect(code.json()).resolves.toEqual({
+      json: { code: "ABCD-1234", expiresAt: "2026-12-12T00:00:00.000Z" },
+    });
   });
 });
 
@@ -1029,6 +1052,10 @@ describe("messaging.chatTools", () => {
             throw new PersonalChatError("not_primary");
           },
           poll: async () => ({ status: "wait" as const }),
+          connect: async () => {
+            throw new PersonalChatError("invalid_credentials");
+          },
+          issueLinkCode: async () => ({ code: "ABCD-1234", expiresAt: "2026-12-12T00:00:00.000Z" }),
           unlink: async () => undefined,
         },
       }),
@@ -1040,5 +1067,24 @@ describe("messaging.chatTools", () => {
     expect(response.status).toBe(400);
     const body = (await response.json()) as { json?: { message?: string } };
     expect(body.json?.message).toBe("Only the primary bot can link WeChat.");
+
+    const invalid = await call(handler, actor, "messaging/chatTools/connect", {
+      botId: "bot-1",
+      provider: "feishu",
+      appId: "cli_a1b2c3d4e5f67890",
+      appSecret: "wrong",
+    });
+    expect(invalid.status).toBe(400);
+    const invalidBody = (await invalid.json()) as { json?: { message?: string } };
+    expect(invalidBody.json?.message).toBe("Invalid app credentials.");
+
+    const code = await call(handler, actor, "messaging/chatTools/linkCode", {
+      botId: "bot-1",
+      provider: "feishu",
+    });
+    expect(code.status).toBe(200);
+    await expect(code.json()).resolves.toEqual({
+      json: { code: "ABCD-1234", expiresAt: "2026-12-12T00:00:00.000Z" },
+    });
   });
 });

@@ -19,6 +19,11 @@ export function linkableChatAppsFor(isPrimary: boolean): readonly string[] {
   return isPrimary ? linkableChatApps() : ["feishu"];
 }
 
+/** Chat apps that also accept existing app credentials instead of scanning to create a new app. */
+export function credentialLinkableChatApps(): readonly string[] {
+  return ["feishu"];
+}
+
 /** User-facing name of a messaging provider (falls back to the raw id). */
 export function messagingProviderName(provider: string): string {
   // Extra named Telegram bots mount as "telegram-<name>".

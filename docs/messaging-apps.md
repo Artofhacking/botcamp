@@ -50,7 +50,7 @@ group. Turn privacy mode off so the bot hears the whole group: in BotFather run 
 choose **Disable**, or make the bot a group admin. With privacy mode on it only sees messages that
 mention it. Telegram broadcast channels are not group chats; posts there never reach your bot.
 
-Slack rooms added through a workspace are team conversations, the only ones with per-room
+Slack rooms added through a workspace and Feishu group chats on a linked bot are team conversations, the ones with per-room
 settings. Open a conversation's **Settings** to decide how the bot behaves there:
 
 - **Listening**: **Listen** to everything, or **Mentions only**. Either way, the bot answers when

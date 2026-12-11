@@ -117,7 +117,7 @@ import {
   PLUGIN_SUBMISSIONS_PATH,
   SERVER_BUILD_HEADER,
 } from "@botcamp/contracts";
-import { encryptionKeyWarning, signupPolicyFromEnv } from "@botcamp/core";
+import { encryptionKeyWarning, linkableChatApps, signupPolicyFromEnv } from "@botcamp/core";
 import type { Pool, PrismaClient } from "@botcamp/db";
 import {
   BURST_CONTAINER_TIERS,
@@ -1378,10 +1378,24 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
     const flushPendingTeamChatInbound = (bridge: TeamChatBridge) => {
       pendingTeamChatInbound.flush((event) => handleTeamChatInbound(bridge, event));
     };
-    const makeTeamChatBridge = (
-      botId: string,
-      installation?: { id: string; workspaceId: string },
-    ) => {
+    type InstalledTarget = {
+      id: string;
+      provider: string;
+      botId: string;
+      workspaceId: string;
+      source: "installation" | "chat_tool";
+    };
+    const installedBridgeKey = (target: Pick<InstalledTarget, "source" | "id">) =>
+      `${target.source}:${target.id}`;
+    const isInstalledTargetActive = (target: Pick<InstalledTarget, "source" | "id">) =>
+      target.source === "chat_tool"
+        ? personalChat
+          ? personalChat!.isActive(target.id)
+          : Promise.resolve(false)
+        : messagingInstallations
+          ? messagingInstallations!.isActive(target.id)
+          : Promise.resolve(false);
+    const makeTeamChatBridge = (botId: string, installation?: InstalledTarget) => {
       const judge =
         env.teamChatJudgeProvider && env.teamChatJudgeModel
           ? new ModelTeamChatEngagementJudge({
@@ -1404,6 +1418,12 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
               deploymentModelKey: env.deploymentModelKey,
               allowPrivateEndpoint: env.mcpAllowPrivateEndpoint,
             });
+      const providerId = installation?.provider ?? "slack";
+      const conversationPrefix = installation
+        ? installation.source === "chat_tool"
+          ? `${installation.provider}:${installation.workspaceId}:chat:`
+          : `${installation.provider}~${installation.id}:`
+        : undefined;
       const bridge = new TeamChatBridge({
         prisma,
         events,
@@ -1416,18 +1436,16 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
             { spaceId, userId },
             input,
           ),
-        providerId: "slack",
+        providerId,
         botId,
         workspaceId: installation?.workspaceId,
-        conversationPrefix: installation ? `slack~${installation.id}:` : undefined,
+        conversationPrefix,
         onUnavailable: installation
           ? () => {
-              installedBridges.delete(installation.id);
+              installedBridges.delete(installedBridgeKey(installation));
             }
           : undefined,
-        isAvailable: installation
-          ? async () => Boolean(await messagingInstallations?.isActive(installation.id))
-          : undefined,
+        isAvailable: installation ? () => isInstalledTargetActive(installation) : undefined,
         judge,
         acknowledge: receipts?.acknowledge,
       });
@@ -1440,42 +1458,55 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
     const installedRetries = new TeamChatStartupRetries((error) =>
       getLogger().error("installed team chat restore failed; retrying", error),
     );
-    const retryInstalledBridge = (installation: {
-      id: string;
-      botId: string;
-      workspaceId: string;
-    }) => {
-      installedRetries.schedule(installation.id, () =>
+    const retryInstalledBridge = (installation: InstalledTarget) => {
+      const key = installedBridgeKey(installation);
+      installedRetries.schedule(key, () =>
         runAsSystem("retry installed team chat", async () => {
           if (messagingStopped) return;
-          const active = await messagingInstallations?.isActive(installation.id);
+          const active = await isInstalledTargetActive(installation);
           if (!active || messagingStopped) return;
           await installedBridge(installation);
         }),
       );
     };
-    const installedBridge = (installation: { id: string; botId: string; workspaceId: string }) => {
-      const existing = installedBridges.get(installation.id);
+    const installedBridge = (installation: InstalledTarget) => {
+      const key = installedBridgeKey(installation);
+      const existing = installedBridges.get(key);
       if (existing) return existing.pending;
       const bridge = makeTeamChatBridge(installation.botId, installation);
       const pending = bridge
         .start()
         .then(() => {
-          installedRetries.succeeded(installation.id);
+          installedRetries.succeeded(key);
           return bridge;
         })
         .catch(async (error) => {
-          installedBridges.delete(installation.id);
+          installedBridges.delete(key);
           await bridge.stop();
           retryInstalledBridge(installation);
           throw error;
         });
-      installedBridges.set(installation.id, { bridge, pending });
+      installedBridges.set(key, { bridge, pending });
       return pending;
     };
-    if (messagingInstallations) {
+    const startupTargets: InstalledTarget[] = [
+      ...(messagingInstallations
+        ? (await messagingInstallations.targets()).map((target) => ({
+            ...target,
+            provider: "slack",
+            source: "installation" as const,
+          }))
+        : []),
+      ...(personalChat
+        ? (await personalChat.groupTargets()).map((target) => ({
+            ...target,
+            source: "chat_tool" as const,
+          }))
+        : []),
+    ];
+    if (startupTargets.length > 0) {
       await Promise.all(
-        (await messagingInstallations.targets()).map((installation) =>
+        startupTargets.map((installation) =>
           runAsSystem("resume installed team chat", () => installedBridge(installation)).catch(
             (error) => {
               getLogger().error("installed team chat could not resume", error);
@@ -1555,10 +1586,12 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
       }
       if (event.installationBotId && !event.isDirect) {
         if (!event.installationId || !event.workspaceId) return;
-        const installation = {
+        const installation: InstalledTarget = {
           id: event.installationId,
+          provider: event.provider,
           botId: event.installationBotId,
           workspaceId: event.workspaceId,
+          source: linkableChatApps().includes(event.provider) ? "chat_tool" : "installation",
         };
         await handleTeamChatInbound(await installedBridge(installation), event);
         return;

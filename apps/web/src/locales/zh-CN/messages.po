@@ -864,6 +864,14 @@ msgstr "API 令牌"
 msgid "API URL"
 msgstr "API 地址"
 
+#: src/pages/shell/chat-tool-link.tsx
+msgid "App ID"
+msgstr "App ID"
+
+#: src/pages/shell/chat-tool-link.tsx
+msgid "App Secret"
+msgstr "App Secret"
+
 #: src/pages/AccountSettingsOverlay.tsx
 msgid "Appearance"
 msgstr "外观"
@@ -2869,6 +2877,7 @@ msgstr "下次不再提醒"
 #: src/lib/ticket-status.ts
 #: src/pages/ActivityList.tsx
 #: src/pages/shell/avatar-studio-popover.tsx
+#: src/pages/shell/chat-tool-link.tsx
 #: src/pages/shell/import-setup-card.tsx
 #: src/pages/shell/message-view.tsx
 msgid "Done"
@@ -3343,6 +3352,10 @@ msgstr "群组"
 msgid "Group chat"
 msgstr "群聊"
 
+#: src/pages/shell/chat-tool-link.tsx
+msgid "Group chats work now. Send this code in a direct message to also link DMs."
+msgstr "群聊已可用。若需同时启用私聊，请把此验证码私信发给机器人。"
+
 #: src/pages/GroupPanel.tsx
 #: src/pages/SharedGroupPanel.tsx
 msgid "Group settings"
@@ -3738,6 +3751,7 @@ msgid "Link copied"
 msgstr "链接已复制"
 
 #: src/pages/MessagingSettingsPanel.tsx
+#: src/pages/shell/chat-tool-link.tsx
 msgid "Link DMs"
 msgstr "关联私信"
 
@@ -6852,6 +6866,10 @@ msgstr "使用默认设置"
 #: src/pages/SpaceSettingOverrides.tsx
 msgid "Use defaults for {label}"
 msgstr "{label}使用默认设置"
+
+#: src/pages/shell/chat-tool-link.tsx
+msgid "Use existing app"
+msgstr "连接已有应用"
 
 #: src/components/integrations/plugin-marketplace.tsx
 msgid "Use in this bot"

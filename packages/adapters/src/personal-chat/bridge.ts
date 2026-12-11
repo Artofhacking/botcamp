@@ -7,7 +7,12 @@ import type {
 } from "@botcamp/adapter-kit";
 import { linkableChatApps } from "@botcamp/core";
 import type { PrismaClient } from "@botcamp/db";
-import { runAsSystem } from "@botcamp/db";
+import {
+  formatMessagingLinkCode,
+  issueMessagingLinkCode,
+  normalizeMessagingLinkCode,
+  runAsSystem,
+} from "@botcamp/db";
 import { getLogger } from "@botcamp/logging";
 import type { FeishuClient, FeishuInbound, FeishuLogin, FeishuSession } from "./feishu.js";
 import { createFeishuClient, FEISHU_CHAT_PROVIDER, FeishuProtocolError } from "./feishu.js";
@@ -31,6 +36,13 @@ export interface PersonalChatLink {
   provider: string;
   address: string;
   botId: string;
+  dmLinked?: boolean;
+}
+
+export interface PersonalChatConnectResult {
+  link: PersonalChatLink;
+  linkCode?: string;
+  linkCodeExpiresAt?: string;
 }
 
 export type PersonalChatPoll =
@@ -39,12 +51,20 @@ export type PersonalChatPoll =
 
 export class PersonalChatError extends Error {
   constructor(
-    readonly code: "not_primary" | "already_linked" | "not_found" | "expired" | "unavailable",
+    readonly code:
+      | "not_primary"
+      | "already_linked"
+      | "not_found"
+      | "expired"
+      | "unavailable"
+      | "invalid_credentials",
   ) {
     super(code);
     this.name = "PersonalChatError";
   }
 }
+
+const FEISHU_GROUP_PEER_PREFIX = "chat:";
 
 export function personalChatThreadId(
   accountId: string,
@@ -52,6 +72,14 @@ export function personalChatThreadId(
   provider: string = PERSONAL_CHAT_PROVIDER,
 ): string {
   return `${provider}:${accountId}:${peerId}`;
+}
+
+export function feishuGroupThreadId(accountId: string, chatId: string): string {
+  return personalChatThreadId(
+    accountId,
+    `${FEISHU_GROUP_PEER_PREFIX}${chatId}`,
+    FEISHU_CHAT_PROVIDER,
+  );
 }
 
 export function parsePersonalChatThreadId(
@@ -200,6 +228,120 @@ export class PersonalChatBridge {
     return { status: "wait" };
   }
 
+  async connect(
+    actor: PersonalChatActor,
+    input: { botId: string; provider: string; appId: string; appSecret: string },
+  ): Promise<PersonalChatConnectResult> {
+    const bot = await this.prisma.bot.findFirst({
+      where: { id: input.botId, userId: actor.userId, spaceId: actor.spaceId, archivedAt: null },
+      select: { id: true, isPrimary: true, name: true },
+    });
+    if (!bot) throw new PersonalChatError("not_found");
+    if (input.provider !== FEISHU_CHAT_PROVIDER) throw new PersonalChatError("unavailable");
+    if (await this.alreadyLinked(actor, input.botId, input.provider)) {
+      throw new PersonalChatError("already_linked");
+    }
+    let session: FeishuSession;
+    try {
+      session = await this.feishu.verify(input.appId, input.appSecret);
+    } catch (error) {
+      if (error instanceof FeishuProtocolError) throw new PersonalChatError("invalid_credentials");
+      throw error;
+    }
+    await this.clearLogins(actor, input.botId);
+    const id = randomBytes(16).toString("hex");
+    const sealed = await this.secrets.put(JSON.stringify(session), secretContext(id, actor), {
+      recordId: id,
+    });
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        if (await this.alreadyLinked(actor, input.botId, FEISHU_CHAT_PROVIDER, tx)) {
+          throw new PersonalChatError("already_linked");
+        }
+        await tx.chatToolLink.create({
+          data: {
+            id,
+            provider: FEISHU_CHAT_PROVIDER,
+            accountId: session.appId,
+            address: session.appId,
+            spaceId: actor.spaceId,
+            userId: actor.userId,
+            botId: input.botId,
+            ciphertext: sealed.ciphertext,
+          },
+        });
+      });
+    } catch (error) {
+      await this.secrets.delete(sealed.ciphertext, id).catch(() => undefined);
+      if (error instanceof PersonalChatError) throw error;
+      if (isUnique(error)) throw new PersonalChatError("already_linked");
+      throw error;
+    }
+    if (this.abort) this.watch(id, this.abort.signal);
+    const issued = await issueMessagingLinkCode(this.prisma, {
+      userId: actor.userId,
+      spaceId: actor.spaceId,
+      botId: input.botId,
+    });
+    return {
+      link: {
+        provider: FEISHU_CHAT_PROVIDER,
+        address: session.appId,
+        botId: input.botId,
+        dmLinked: false,
+      },
+      linkCode: formatMessagingLinkCode(issued.code),
+      linkCodeExpiresAt: issued.expiresAt.toISOString(),
+    };
+  }
+
+  async issueLinkCode(
+    actor: PersonalChatActor,
+    botId: string,
+    provider: string,
+  ): Promise<{ code: string; expiresAt: string }> {
+    if (provider !== FEISHU_CHAT_PROVIDER) throw new PersonalChatError("unavailable");
+    const link = await this.prisma.chatToolLink.findFirst({
+      where: { botId, userId: actor.userId, spaceId: actor.spaceId, provider },
+      select: { id: true, accountId: true, address: true },
+    });
+    if (!link) throw new PersonalChatError("not_found");
+    if (link.address !== link.accountId) throw new PersonalChatError("already_linked");
+    const issued = await issueMessagingLinkCode(this.prisma, {
+      userId: actor.userId,
+      spaceId: actor.spaceId,
+      botId,
+    });
+    return {
+      code: formatMessagingLinkCode(issued.code),
+      expiresAt: issued.expiresAt.toISOString(),
+    };
+  }
+
+  async isActive(id: string): Promise<boolean> {
+    const row = await runAsSystem("check linked chat app", () =>
+      this.prisma.chatToolLink.findUnique({ where: { id }, select: { id: true } }),
+    );
+    return Boolean(row);
+  }
+
+  async groupTargets(): Promise<
+    Array<{ id: string; provider: string; botId: string; workspaceId: string }>
+  > {
+    const rows = await runAsSystem("list linked group chat apps", () =>
+      this.prisma.chatToolLink.findMany({
+        where: { provider: FEISHU_CHAT_PROVIDER },
+        select: { id: true, provider: true, botId: true, accountId: true },
+      }),
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      provider: row.provider,
+      botId: row.botId,
+      workspaceId: row.accountId,
+    }));
+  }
+
   async unlink(actor: PersonalChatActor, botId: string, provider?: string): Promise<void> {
     const link = await this.prisma.chatToolLink.findFirst({
       where: {
@@ -211,11 +353,13 @@ export class PersonalChatBridge {
       orderBy: { createdAt: "asc" },
     });
     if (!link) throw new PersonalChatError("not_found");
-    try {
-      const session = readSession(await this.secrets.load(link.ciphertext, link.id));
-      await this.client.notify(session, false);
-    } catch {
-      // Stopping is best-effort. The link still has to come off.
+    if (link.provider === PERSONAL_CHAT_PROVIDER) {
+      try {
+        const session = readSession(await this.secrets.load(link.ciphertext, link.id));
+        await this.client.notify(session, false);
+      } catch {
+        // Stopping is best-effort. The link still has to come off.
+      }
     }
     await this.prisma.messagingIdentity.deleteMany({
       where: { botId, provider: link.provider, userId: actor.userId },
@@ -250,7 +394,14 @@ export class PersonalChatBridge {
     if (!link) throw new Error("Chat app is not linked");
     if (parsed.provider === FEISHU_CHAT_PROVIDER) {
       const session = readFeishuSession(await this.secrets.load(link.ciphertext, link.id));
-      const handle = await this.feishu.sendText(session, parsed.peerId, body);
+      const handle = parsed.peerId.startsWith(FEISHU_GROUP_PEER_PREFIX)
+        ? await this.feishu.sendText(
+            session,
+            parsed.peerId.slice(FEISHU_GROUP_PEER_PREFIX.length),
+            body,
+            "chat_id",
+          )
+        : await this.feishu.sendText(session, parsed.peerId, body);
       return { handle };
     }
     const session = readSession(await this.secrets.load(link.ciphertext, link.id));
@@ -724,7 +875,41 @@ export class PersonalChatBridge {
   ) {
     try {
       if (session.botOpenId && message.from === session.botOpenId) return;
+      if (message.chatType === "group") {
+        if (!message.chatId) return;
+        const [channelName, fromLabel] = await Promise.all([
+          this.feishu.chatName?.(session, message.chatId).catch(() => null) ?? null,
+          this.feishu.userName?.(session, message.from).catch(() => null) ?? null,
+        ]);
+        await this.sink?.({
+          type: "message",
+          provider: FEISHU_CHAT_PROVIDER,
+          handle: message.handle,
+          threadId: feishuGroupThreadId(link.accountId, message.chatId),
+          isDirect: false,
+          from: message.from,
+          fromLabel,
+          channelName,
+          participants: [],
+          content: message.text,
+          mediaUrl: null,
+          mentionsBot: message.mentionsBot,
+          kind: message.mentionsBot ? "mention" : "ambient",
+          senderIsBot: message.senderIsBot,
+          workspaceId: link.accountId,
+          installationId: link.id,
+          installationSpaceId: link.spaceId,
+          installationBotId: link.botId,
+          conversationKey: `${link.id}:${FEISHU_CHAT_PROVIDER}:chat:${message.chatId}`,
+          replyThreadId: null,
+        });
+        return;
+      }
       if (!session.userOpenId) {
+        if (session.requireLinkCode) {
+          await this.redeemFeishuDmCode(link, session, message.from, message.text);
+          return;
+        }
         const bound = await this.bindFeishuUser(link, session, message.from);
         if (!bound) return;
       } else if (message.from !== session.userOpenId) {
@@ -746,6 +931,48 @@ export class PersonalChatBridge {
     } catch (error) {
       getLogger().error("chat app receive failed", error);
     }
+  }
+
+  private async redeemFeishuDmCode(
+    link: {
+      id: string;
+      ciphertext: string;
+      spaceId: string;
+      userId: string;
+      botId: string;
+      accountId: string;
+    },
+    session: FeishuSession,
+    from: string,
+    text: string,
+  ): Promise<void> {
+    const code = normalizeMessagingLinkCode(text);
+    if (!code) return;
+    const claimed = await runAsSystem("redeem feishu dm link code", async () => {
+      const row = await this.prisma.messagingLinkCode.findUnique({ where: { code } });
+      if (
+        !row ||
+        row.expiresAt.getTime() < Date.now() ||
+        row.botId !== link.botId ||
+        row.userId !== link.userId ||
+        row.spaceId !== link.spaceId
+      ) {
+        return false;
+      }
+      const deleted = await this.prisma.messagingLinkCode.deleteMany({ where: { id: row.id } });
+      return deleted.count === 1;
+    });
+    if (!claimed) return;
+    const bound = await this.bindFeishuUser(link, session, from);
+    if (!bound) return;
+    const bot = await runAsSystem("read bot name for feishu confirmation", () =>
+      this.prisma.bot.findUnique({ where: { id: link.botId }, select: { name: true } }),
+    );
+    await this.feishu
+      .sendText(session, from, `Linked. Messages here now reach "${bot?.name ?? "your agent"}".`)
+      .catch((error: unknown) => {
+        getLogger().warn("feishu dm confirmation failed", { error });
+      });
   }
 
   /** The event names no sender, so it can only be the person bound to this app. */
@@ -781,7 +1008,9 @@ export class PersonalChatBridge {
     from: string,
   ): Promise<boolean> {
     const previous = session.userOpenId;
+    const previousRequireCode = session.requireLinkCode;
     session.userOpenId = from;
+    delete session.requireLinkCode;
     const sealed = await this.secrets.put(JSON.stringify(session), secretContext(link.id, link), {
       recordId: link.id,
     });
@@ -808,6 +1037,7 @@ export class PersonalChatBridge {
       );
     } catch (error) {
       session.userOpenId = previous;
+      if (previousRequireCode) session.requireLinkCode = previousRequireCode;
       await this.secrets.delete(sealed.ciphertext, link.id).catch(() => undefined);
       if (isUnique(error) || (error instanceof Error && error.message === "lost")) return false;
       throw error;
@@ -880,8 +1110,22 @@ export class PersonalChatBridge {
   }
 }
 
-function publicLink(link: { provider: string; address: string; botId: string }): PersonalChatLink {
-  return { provider: link.provider, address: link.address, botId: link.botId };
+function publicLink(link: {
+  provider: string;
+  accountId?: string;
+  address: string;
+  botId: string;
+}): PersonalChatLink {
+  const unlinkedDm =
+    link.provider === FEISHU_CHAT_PROVIDER &&
+    Boolean(link.accountId) &&
+    link.address === link.accountId;
+  return {
+    provider: link.provider,
+    address: link.address,
+    botId: link.botId,
+    ...(unlinkedDm ? { dmLinked: false } : {}),
+  };
 }
 
 function secretContext(id: string, actor: { spaceId: string; userId: string }): AdapterContext {
@@ -938,6 +1182,7 @@ function readFeishuSession(raw: string): FeishuSession {
     openBase: value.openBase,
     botOpenId: value.botOpenId ?? "",
     userOpenId: value.userOpenId ?? "",
+    ...(value.requireLinkCode ? { requireLinkCode: true } : {}),
   };
 }
 

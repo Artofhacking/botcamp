@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 /** A bot the person confirms by scanning. Separate from the deployment-wide webhook bot. */
@@ -38,13 +39,21 @@ export interface FeishuSession {
   openBase: typeof FEISHU_OPEN | typeof LARK_OPEN;
   botOpenId: string;
   userOpenId: string;
+  /** True when linked via existing app credentials; personal DMs stay locked until a code is redeemed. */
+  requireLinkCode?: boolean;
 }
 
 export interface FeishuInbound {
   handle: string;
   from: string;
   text: string;
+  chatType: "p2p" | "group";
+  chatId: string;
+  mentionsBot: boolean;
+  senderIsBot: boolean;
 }
+
+export type FeishuReceiveIdType = "open_id" | "chat_id";
 
 export type FeishuPoll =
   | { kind: "wait"; login: FeishuLogin }
@@ -55,9 +64,20 @@ export interface FeishuClient {
   /** appName is the suggested name for the new Feishu app. */
   begin(appName?: string): Promise<{ login: FeishuLogin; image: string; expiresInMs: number }>;
   poll(login: FeishuLogin): Promise<FeishuPoll>;
-  sendText(session: FeishuSession, peerId: string, text: string): Promise<string>;
+  /** Validates existing app credentials, auto-detecting Feishu vs Lark, and resolves the bot open_id. */
+  verify(appId: string, appSecret: string): Promise<FeishuSession>;
+  sendText(
+    session: FeishuSession,
+    peerId: string,
+    text: string,
+    receiveIdType?: FeishuReceiveIdType,
+  ): Promise<string>;
   /** Takes back a message this app sent. */
   recall(session: FeishuSession, messageId: string): Promise<void>;
+  /** Best-effort group chat name lookup; returns null when unavailable or lacking scope. */
+  chatName?(session: FeishuSession, chatId: string): Promise<string | null>;
+  /** Best-effort sender display name lookup; returns null when unavailable or lacking scope. */
+  userName?(session: FeishuSession, openId: string): Promise<string | null>;
   listen(
     session: FeishuSession,
     signal: AbortSignal,
@@ -75,8 +95,8 @@ export function readFeishuRecall(data: unknown): string | null {
   return event.message_id;
 }
 
-/** Direct text only. Rooms, the bot's own copies, and other people's chats are ignored. */
-export function readFeishuDirectMessage(
+/** Direct or group message. Self-messages and direct messages from other people are ignored. */
+export function readFeishuMessage(
   data: unknown,
   boundUser: string,
   botOpenId: string,
@@ -86,35 +106,72 @@ export function readFeishuDirectMessage(
     sender?: { sender_type?: string; sender_id?: { open_id?: string } };
     message?: {
       message_id?: string;
+      chat_id?: string;
       chat_type?: string;
       message_type?: string;
       content?: string;
-      mentions?: { key?: string; name?: string }[];
+      mentions?: { key?: string; name?: string; id?: { open_id?: string } }[];
     };
   };
   const message = event.message;
   const from = event.sender?.sender_id?.open_id ?? "";
   if (!message?.message_id || !from) return null;
-  if (message.chat_type !== "p2p") return null;
-  if (event.sender?.sender_type === "bot" || (botOpenId && from === botOpenId)) return null;
-  if (boundUser && from !== boundUser) return null;
-  const text = messageText(
-    message.message_type ?? "",
-    message.content ?? "",
-    message.mentions ?? [],
-  );
+  if (botOpenId && from === botOpenId) return null;
+  const senderIsBot = event.sender?.sender_type === "bot";
+  const chatType = message.chat_type;
+  if (chatType !== "p2p" && chatType !== "group") return null;
+  if (chatType === "p2p") {
+    if (senderIsBot) return null;
+    if (boundUser && from !== boundUser) return null;
+  } else if (!message.chat_id) {
+    return null;
+  }
+  const mentions = message.mentions ?? [];
+  const text = messageText(message.message_type ?? "", message.content ?? "", mentions);
   if (!text) return null;
-  return { handle: message.message_id, from, text };
+  const mentionsBot =
+    chatType === "p2p" ||
+    Boolean(botOpenId && mentions.some((mention) => mention.id?.open_id === botOpenId));
+  return {
+    handle: message.message_id,
+    from,
+    text,
+    chatType,
+    chatId: message.chat_id ?? "",
+    mentionsBot,
+    senderIsBot,
+  };
 }
+
+/** Direct text only. Rooms, the bot's own copies, and other people's chats are ignored. */
+export function readFeishuDirectMessage(
+  data: unknown,
+  boundUser: string,
+  botOpenId: string,
+): { handle: string; from: string; text: string } | null {
+  const message = readFeishuMessage(data, boundUser, botOpenId);
+  if (message?.chatType !== "p2p") return null;
+  return { handle: message.handle, from: message.from, text: message.text };
+}
+
+const METADATA_CACHE_TTL_MS = 10 * 60_000;
+const METADATA_CACHE_LIMIT = 500;
 
 export function createFeishuClient(fetchImpl: typeof fetch = fetch): FeishuClient {
   const tokens = new Map<string, { token: string; until: number }>();
+  const chatNames = new Map<string, { value: string | null; until: number }>();
+  const userNames = new Map<string, { value: string | null; until: number }>();
   return {
     begin: (appName) => begin(fetchImpl, appName),
     poll: (login) => poll(fetchImpl, login, tokens),
-    sendText: (session, peerId, text) => sendText(fetchImpl, tokens, session, peerId, text),
+    verify: (appId, appSecret) => verify(fetchImpl, tokens, appId, appSecret),
+    sendText: (session, peerId, text, receiveIdType) =>
+      sendText(fetchImpl, tokens, session, peerId, text, receiveIdType),
     recall: (session, messageId) => recall(fetchImpl, tokens, session, messageId),
-    listen: (session, signal, onMessage, onRecall) => listen(session, signal, onMessage, onRecall),
+    chatName: (session, chatId) => lookupChatName(fetchImpl, tokens, chatNames, session, chatId),
+    userName: (session, openId) => lookupUserName(fetchImpl, tokens, userNames, session, openId),
+    listen: (session, signal, onMessage, onRecall) =>
+      listen(fetchImpl, tokens, session, signal, onMessage, onRecall),
   };
 }
 
@@ -206,12 +263,52 @@ async function poll(
   };
 }
 
+async function verify(
+  fetchImpl: typeof fetch,
+  tokens: Map<string, { token: string; until: number }>,
+  appId: string,
+  appSecret: string,
+): Promise<FeishuSession> {
+  const cleanId = appId.trim();
+  const cleanSecret = appSecret.trim();
+  if (!/^cli_[0-9a-f]{16}$/i.test(cleanId) || !cleanSecret) {
+    throw new FeishuProtocolError("Feishu app credentials are not usable");
+  }
+  let openBase: typeof FEISHU_OPEN | typeof LARK_OPEN | null = null;
+  for (const candidate of [FEISHU_OPEN, LARK_OPEN] as const) {
+    try {
+      await tenantToken(fetchImpl, tokens, candidate, cleanId, cleanSecret);
+      openBase = candidate;
+      break;
+    } catch {
+      // Try the international endpoint when the mainland endpoint rejects the app.
+    }
+  }
+  if (!openBase) throw new FeishuProtocolError("Feishu did not accept the app credentials");
+  let botOpenId = "";
+  try {
+    botOpenId = await botOpenIdFor(fetchImpl, tokens, openBase, cleanId, cleanSecret);
+  } catch {
+    botOpenId = "";
+  }
+  return {
+    kind: "feishu",
+    appId: cleanId,
+    appSecret: cleanSecret,
+    openBase,
+    botOpenId,
+    userOpenId: "",
+    requireLinkCode: true,
+  };
+}
+
 async function sendText(
   fetchImpl: typeof fetch,
   tokens: Map<string, { token: string; until: number }>,
   session: FeishuSession,
   peerId: string,
   text: string,
+  receiveIdType: FeishuReceiveIdType = "open_id",
 ): Promise<string> {
   const token = await tenantToken(
     fetchImpl,
@@ -222,7 +319,7 @@ async function sendText(
   );
   const payload = await postJson(
     fetchImpl,
-    `${session.openBase}/open-apis/im/v1/messages?receive_id_type=open_id`,
+    `${session.openBase}/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`,
     { receive_id: peerId, msg_type: "text", content: JSON.stringify({ text }) },
     token,
   );
@@ -230,6 +327,89 @@ async function sendText(
   const messageId = nestedString(payload, "data", "message_id");
   if (code !== 0 || !messageId) throw new FeishuProtocolError("Feishu did not accept the message");
   return messageId;
+}
+
+async function lookupChatName(
+  fetchImpl: typeof fetch,
+  tokens: Map<string, { token: string; until: number }>,
+  cache: Map<string, { value: string | null; until: number }>,
+  session: FeishuSession,
+  chatId: string,
+): Promise<string | null> {
+  const key = `${session.openBase}:${session.appId}:${chatId}`;
+  const cached = cache.get(key);
+  if (cached && cached.until > Date.now()) return cached.value;
+  let name: string | null = null;
+  try {
+    const token = await tenantToken(
+      fetchImpl,
+      tokens,
+      session.openBase,
+      session.appId,
+      session.appSecret,
+    );
+    const payload = await getJson(
+      fetchImpl,
+      `${session.openBase}/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`,
+      token,
+    );
+    if (fieldNumber(payload, "code") === 0) {
+      name = nestedString(payload, "data", "name") || null;
+    }
+  } catch {
+    name = null;
+  }
+  cacheMetadata(cache, key, name);
+  return name;
+}
+
+async function lookupUserName(
+  fetchImpl: typeof fetch,
+  tokens: Map<string, { token: string; until: number }>,
+  cache: Map<string, { value: string | null; until: number }>,
+  session: FeishuSession,
+  openId: string,
+): Promise<string | null> {
+  const key = `${session.openBase}:${session.appId}:${openId}`;
+  const cached = cache.get(key);
+  if (cached && cached.until > Date.now()) return cached.value;
+  let name: string | null = null;
+  try {
+    const token = await tenantToken(
+      fetchImpl,
+      tokens,
+      session.openBase,
+      session.appId,
+      session.appSecret,
+    );
+    const payload = await getJson(
+      fetchImpl,
+      `${session.openBase}/open-apis/contact/v3/users/${encodeURIComponent(openId)}?user_id_type=open_id`,
+      token,
+    );
+    if (fieldNumber(payload, "code") === 0) {
+      const data = payload.data;
+      const user = data && typeof data === "object" ? (data as Record<string, unknown>).user : null;
+      const raw = user && typeof user === "object" ? (user as Record<string, unknown>).name : null;
+      name = typeof raw === "string" && raw.trim() ? raw.trim() : null;
+    }
+  } catch {
+    name = null;
+  }
+  cacheMetadata(cache, key, name);
+  return name;
+}
+
+function cacheMetadata(
+  cache: Map<string, { value: string | null; until: number }>,
+  key: string,
+  value: string | null,
+) {
+  if (cache.size >= METADATA_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, { value, until: Date.now() + METADATA_CACHE_TTL_MS });
 }
 
 async function recall(
@@ -260,6 +440,8 @@ async function recall(
 }
 
 async function listen(
+  fetchImpl: typeof fetch,
+  tokens: Map<string, { token: string; until: number }>,
   session: FeishuSession,
   signal: AbortSignal,
   onMessage: (message: FeishuInbound) => Promise<void>,
@@ -269,6 +451,21 @@ async function listen(
   if (!/^cli_[0-9a-f]{16}$/i.test(session.appId)) {
     throw new FeishuProtocolError("Feishu app id is not usable");
   }
+  let botOpenId = session.botOpenId;
+  if (!botOpenId) {
+    try {
+      botOpenId = await botOpenIdFor(
+        fetchImpl,
+        tokens,
+        session.openBase,
+        session.appId,
+        session.appSecret,
+      );
+    } catch {
+      botOpenId = "";
+    }
+  }
+  if (signal.aborted) return;
   const sdk = await import("@larksuiteoapi/node-sdk");
   let finish: ((error?: Error) => void) | undefined;
   const ws = new sdk.WSClient({
@@ -284,7 +481,7 @@ async function listen(
   });
   const dispatcher = new sdk.EventDispatcher({}).register({
     "im.message.receive_v1": (data) => {
-      const message = readFeishuDirectMessage(data, session.userOpenId, session.botOpenId);
+      const message = readFeishuMessage(data, session.userOpenId, botOpenId);
       if (!message) return;
       void onMessage(message).catch(() => undefined);
     },
@@ -378,7 +575,9 @@ async function tenantToken(
   appId: string,
   appSecret: string,
 ): Promise<string> {
-  const cached = tokens.get(appId);
+  const secretTag = createHash("sha256").update(appSecret).digest("hex").slice(0, 16);
+  const cacheKey = `${openBase}:${appId}:${secretTag}`;
+  const cached = tokens.get(cacheKey);
   if (cached && cached.until > Date.now()) return cached.token;
   const payload = await postJson(
     fetchImpl,
@@ -390,7 +589,7 @@ async function tenantToken(
     throw new FeishuProtocolError("Feishu did not grant access");
   }
   const expire = positiveInt(fieldNumber(payload, "expire"), 120);
-  tokens.set(appId, { token, until: Date.now() + Math.max(expire - 60, 30) * 1000 });
+  tokens.set(cacheKey, { token, until: Date.now() + Math.max(expire - 60, 30) * 1000 });
   return token;
 }
 

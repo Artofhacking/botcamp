@@ -864,6 +864,14 @@ msgstr "API token"
 msgid "API URL"
 msgstr "API URL"
 
+#: src/pages/shell/chat-tool-link.tsx
+msgid "App ID"
+msgstr "App ID"
+
+#: src/pages/shell/chat-tool-link.tsx
+msgid "App Secret"
+msgstr "App Secret"
+
 #: src/pages/AccountSettingsOverlay.tsx
 msgid "Appearance"
 msgstr "Appearance"
@@ -2869,6 +2877,7 @@ msgstr "Don't show this again"
 #: src/lib/ticket-status.ts
 #: src/pages/ActivityList.tsx
 #: src/pages/shell/avatar-studio-popover.tsx
+#: src/pages/shell/chat-tool-link.tsx
 #: src/pages/shell/import-setup-card.tsx
 #: src/pages/shell/message-view.tsx
 msgid "Done"
@@ -3343,6 +3352,10 @@ msgstr "Group"
 msgid "Group chat"
 msgstr "Group chat"
 
+#: src/pages/shell/chat-tool-link.tsx
+msgid "Group chats work now. Send this code in a direct message to also link DMs."
+msgstr "Group chats work now. Send this code in a direct message to also link DMs."
+
 #: src/pages/GroupPanel.tsx
 #: src/pages/SharedGroupPanel.tsx
 msgid "Group settings"
@@ -3738,6 +3751,7 @@ msgid "Link copied"
 msgstr "Link copied"
 
 #: src/pages/MessagingSettingsPanel.tsx
+#: src/pages/shell/chat-tool-link.tsx
 msgid "Link DMs"
 msgstr "Link DMs"
 
@@ -6852,6 +6866,10 @@ msgstr "Use defaults"
 #: src/pages/SpaceSettingOverrides.tsx
 msgid "Use defaults for {label}"
 msgstr "Use defaults for {label}"
+
+#: src/pages/shell/chat-tool-link.tsx
+msgid "Use existing app"
+msgstr "Use existing app"
 
 #: src/components/integrations/plugin-marketplace.tsx
 msgid "Use in this bot"

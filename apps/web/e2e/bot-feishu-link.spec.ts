@@ -62,4 +62,33 @@ test("a bot that is not primary lists WeChat disabled, then opens its own Feishu
   expect(JSON.stringify(started)).toContain('"provider":"feishu"');
 
   await captureScreenshot(page, testInfo, "bot-feishu-link");
+
+  let connected: unknown;
+  await page.route("**/rpc/messaging/chatTools/connect", (route) => {
+    connected = route.request().postDataJSON();
+    return route.fulfill(
+      json({
+        link: {
+          provider: "feishu",
+          address: "cli_a1b2c3d4e5f67890",
+          botId: "bot-e2e",
+          dmLinked: false,
+        },
+        linkCode: "ABCD-1234",
+        linkCodeExpiresAt: new Date(Date.now() + 600_000).toISOString(),
+      }),
+    );
+  });
+
+  await dialog.getByRole("button", { name: "Use existing app", exact: true }).click();
+  await dialog.getByLabel("App ID").fill("cli_a1b2c3d4e5f67890");
+  await dialog.getByLabel("App Secret").fill("fake-secret-value");
+  await captureScreenshot(page, testInfo, "bot-feishu-credentials");
+  await dialog.getByRole("button", { name: "Link", exact: true }).click();
+  await expect(dialog.getByText("ABCD-1234")).toBeVisible();
+  expect(JSON.stringify(connected)).toContain('"appId":"cli_a1b2c3d4e5f67890"');
+  await captureScreenshot(page, testInfo, "bot-feishu-dm-code");
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(row.getByTestId("chat-tool-linked-feishu")).toBeVisible();
+  await expect(row.getByRole("button", { name: "Link DMs", exact: true })).toBeVisible();
 });
