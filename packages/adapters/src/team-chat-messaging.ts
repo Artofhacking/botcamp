@@ -9,6 +9,12 @@ import type {
   TeamChatSendResult,
 } from "@botcamp/adapter-kit";
 
+export const TEAM_CHAT_MENTION_REPLY_PREFIX = "team-chat-mention:";
+
+export function teamChatMentionReplyKey(id: string): string {
+  return `${TEAM_CHAT_MENTION_REPLY_PREFIX}${id}`;
+}
+
 /** Map a Chat SDK inbound message into a team-chat event, or null if empty. */
 export function toTeamChatInbound(event: MessagingInboundMessage): TeamChatInboundMessage | null {
   const mediaUrl = event.attachments?.length ? "" : event.mediaUrl?.trim();

@@ -1382,28 +1382,28 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
       botId: string,
       installation?: { id: string; workspaceId: string },
     ) => {
-      const judge =
-        env.teamChatJudgeProvider && env.teamChatJudgeModel
-          ? new ModelTeamChatEngagementJudge({
-              prisma,
-              runtime,
-              secrets,
-              deploymentProvider: env.defaultProvider,
-              deploymentModel: env.defaultModel,
-              deploymentModelKey: env.deploymentModelKey,
-              allowPrivateEndpoint: env.mcpAllowPrivateEndpoint,
-              providerOverride: env.teamChatJudgeProvider,
-              modelOverride: env.teamChatJudgeModel,
-            })
-          : new ModelTeamChatEngagementJudge({
-              prisma,
-              runtime,
-              secrets,
-              deploymentProvider: env.defaultProvider,
-              deploymentModel: env.defaultModel,
-              deploymentModelKey: env.deploymentModelKey,
-              allowPrivateEndpoint: env.mcpAllowPrivateEndpoint,
-            });
+      const judge = new ModelTeamChatEngagementJudge({
+        prisma,
+        runtime,
+        secrets,
+        deploymentProvider: env.defaultProvider,
+        deploymentModel: env.defaultModel,
+        deploymentModelKey: env.deploymentModelKey,
+        allowPrivateEndpoint: env.mcpAllowPrivateEndpoint,
+        ...(env.teamChatJudgeProvider && env.teamChatJudgeModel
+          ? { providerOverride: env.teamChatJudgeProvider, modelOverride: env.teamChatJudgeModel }
+          : {}),
+        resolveMentionBackup: (bot, choice, registerSecrets) =>
+          executor.resolveConnectedModel(
+            bot,
+            choice.provider,
+            choice.modelId,
+            registerSecrets,
+            true,
+            choice.thinkingLevel ?? null,
+            choice.credentialId ?? undefined,
+          ),
+      });
       const bridge = new TeamChatBridge({
         prisma,
         events,
@@ -1429,6 +1429,7 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
           ? async () => Boolean(await messagingInstallations?.isActive(installation.id))
           : undefined,
         judge,
+        replyToMention: (input) => judge.replyToMention(input),
         acknowledge: receipts?.acknowledge,
       });
       return bridge;

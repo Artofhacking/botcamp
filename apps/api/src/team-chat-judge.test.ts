@@ -50,6 +50,41 @@ describe("team chat engagement judge", () => {
     expect(parseTeamChatEngagementDecision("not json")).toEqual({ act: false });
   });
 
+  it("generates a group reply with the model and no sandbox tools", async () => {
+    const run = vi.fn(async function* (_request: unknown) {
+      yield { type: "done", text: '{"action":"answer","text":"The report is still in progress."}' };
+    });
+    const judge = new ModelTeamChatEngagementJudge({
+      prisma: {
+        user: { findUnique: vi.fn(async () => null) },
+        deploymentSettings: { findUnique: vi.fn(async () => null) },
+      } as never,
+      runtime: { run } as never,
+      secrets: {} as never,
+      deploymentProvider: "fixture",
+      deploymentModel: "fixture-model",
+    });
+
+    await expect(
+      judge.replyToMention({
+        bot: {
+          id: "bot",
+          spaceId: "space",
+          userId: "owner",
+          name: "Assistant",
+          modelProvider: null,
+          modelId: null,
+        },
+        request: { senderName: "Pat", content: "Has the report finished?", hasAttachments: false },
+        history: [{ senderName: "Pat", content: "Prepare the report", runStatus: "running" }],
+      }),
+    ).resolves.toEqual({ action: "answer", text: "The report is still in progress." });
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      tools: [],
+      prompt: expect.stringContaining('"runStatus":"running"'),
+    });
+  });
+
   it("redacts compatible header values from failed judge diagnostics", async () => {
     const sink = createTestSink();
     const previousLogger = getLogger();

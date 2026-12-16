@@ -1872,6 +1872,33 @@ describe("drain lanes", () => {
     ]);
   });
 
+  it("does not block another sender's group reply behind a retry in the same room", async () => {
+    const deps = createDeps({
+      run: null,
+      outboundRows: [
+        {
+          ...groupRow("held", "t-room", 0),
+          idempotencyKey: "team-chat-mention:held",
+          nextAttemptAt: new Date(Date.now() + 60_000),
+        },
+        { ...groupRow("ready", "t-room", 1), idempotencyKey: "team-chat-mention:ready" },
+      ],
+    });
+
+    await deliverMessagingOutbound(deps, {}, context);
+
+    expect(deps.rows.map((row) => row.status)).toEqual(["pending", "sent"]);
+    expect(deps.sendToThread).toHaveBeenCalledOnce();
+    expect(deps.sendToThread).toHaveBeenCalledWith(
+      {
+        threadId: "t-room",
+        body: "ready",
+        idempotencyKey: "team-chat-mention:ready",
+      },
+      context,
+    );
+  });
+
   it("leaves a conversation alone when another drain claimed its oldest row", async () => {
     const deps = createDeps({
       run: null,
