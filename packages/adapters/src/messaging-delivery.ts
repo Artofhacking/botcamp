@@ -26,6 +26,7 @@ import {
 import { getLogger } from "@botcamp/logging";
 import { MessagingSendError } from "./chat-sdk-surface.js";
 import { splitOutboundBody } from "./messaging-platforms.js";
+import { TEAM_CHAT_MENTION_REPLY_PREFIX } from "./team-chat-messaging.js";
 
 /**
  * Margin under vendor consecutive-outbound caps (sendblue enforces one hard):
@@ -478,7 +479,7 @@ async function drain(deps: MessagingDeliveryDeps, context: AdapterContext): Prom
   // the replies queued behind it.
   const heads = new Map<string, MessagingOutboundRow>();
   for (const row of pending) {
-    const key = row.identityId ?? row.threadId ?? row.id;
+    const key = isIndependentGroupReply(row) ? row.id : (row.identityId ?? row.threadId ?? row.id);
     if (!heads.has(key)) heads.set(key, row);
   }
   const lanes = await Promise.allSettled(
@@ -488,11 +489,27 @@ async function drain(deps: MessagingDeliveryDeps, context: AdapterContext): Prom
   if (failed?.status === "rejected") throw failed.reason;
 }
 
-type Conversation = { identityId: string } | { identityId: null; threadId: string };
+type Conversation =
+  | { identityId: string }
+  | {
+      identityId: null;
+      threadId: string;
+      NOT: { idempotencyKey: { startsWith: string } };
+    };
+
+function isIndependentGroupReply(row: MessagingOutboundRow): boolean {
+  return row.kind === "group" && row.idempotencyKey.startsWith(TEAM_CHAT_MENTION_REPLY_PREFIX);
+}
 
 function conversationOf(row: MessagingOutboundRow): Conversation | null {
   if (row.identityId) return { identityId: row.identityId };
-  if (row.threadId) return { identityId: null, threadId: row.threadId };
+  if (row.threadId && !isIndependentGroupReply(row)) {
+    return {
+      identityId: null,
+      threadId: row.threadId,
+      NOT: { idempotencyKey: { startsWith: TEAM_CHAT_MENTION_REPLY_PREFIX } },
+    };
+  }
   return null;
 }
 
@@ -548,7 +565,11 @@ async function deliverRow(
         return true;
       }
       const sent = await deps.messaging.sendToThread(
-        { threadId: row.threadId, body: row.body },
+        {
+          threadId: row.threadId,
+          body: row.body,
+          ...(isIndependentGroupReply(row) ? { idempotencyKey: row.idempotencyKey } : {}),
+        },
         context,
       );
       accepted = true;

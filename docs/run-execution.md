@@ -28,6 +28,12 @@ another run of the same bot holds it stay queued; the run that releases the comp
 starts the next one waiting, and recovery leaves them untouched until then.
 Execution timing starts after computer ownership is acquired.
 
+An explicit group mention can first get a model reply without opening a sandbox run. The model
+can answer from the group's recent messages and recorded task states, or acknowledge the request
+and delegate it to the regular executor. A busy sandbox therefore need only delay delegated work.
+The bridge gives different senders separate model slots and saves model replies to the delivery
+outbox so provider retries do not regenerate the reply.
+
 Graphile remains responsible for scheduled and maintenance jobs. Those jobs can
 create runs, which use the same direct dispatch path. Legacy run deliveries remain
 supported during rolling upgrades and drain safely against the same database

@@ -5,7 +5,8 @@ import type {
   TeamChatSendRequest,
   TeamChatSendResult,
 } from "@botcamp/adapter-kit";
-import { runContinueJob } from "@botcamp/adapter-kit";
+import { messagingDeliverJob, runContinueJob } from "@botcamp/adapter-kit";
+import { resolveMessagingThreadId, teamChatMentionReplyKey } from "@botcamp/adapters";
 import type { MessageBlock } from "@botcamp/contracts";
 import { ATTACHMENT_MAX_COUNT, AutomatedSenderPoliciesSchema } from "@botcamp/contracts";
 import {
@@ -18,7 +19,11 @@ import type { PrismaClient, ThreadEvents } from "@botcamp/db";
 import { clearEndedRunState, teamChatRunClientNonce } from "@botcamp/db";
 import { getLogger } from "@botcamp/logging";
 import type { MessagingReceipts } from "./messaging-receipts.js";
-import type { TeamChatEngagementJudge } from "./team-chat-judge.js";
+import type {
+  TeamChatEngagementJudge,
+  TeamChatMentionInput,
+  TeamChatMentionReply,
+} from "./team-chat-judge.js";
 import {
   MESSAGE_ROUTING_REARMED_REASON,
   MESSAGE_ROUTING_REASON,
@@ -32,6 +37,7 @@ import { inboundDeliveryClientNonce, messagingWakeIdempotencyKey } from "./webho
 const DEFAULT_RECONCILE_INTERVAL_MS = 1_000;
 const DEFAULT_AMBIENT_DEBOUNCE_MS = 15_000;
 const BATCH_SIZE = 20;
+const MENTION_REPLY_SLOTS = 2;
 const AMBIENT_BATCH_SIZE = 100;
 const AMBIENT_CONTEXT_MESSAGES = 20;
 const AMBIENT_CONTEXT_MESSAGE_CHARS = 2_000;
@@ -76,6 +82,7 @@ interface TeamChatBridgeDeps {
   conversationPrefix?: string;
   onUnavailable?: () => void;
   judge?: TeamChatEngagementJudge;
+  replyToMention?: (input: TeamChatMentionInput) => Promise<TeamChatMentionReply>;
   acknowledge?: MessagingReceipts["acknowledge"];
   reconcileIntervalMs?: number;
   ambientDebounceMs?: number;
@@ -178,6 +185,8 @@ export class TeamChatBridge {
   private readonly inFlightRoutineWakes = new Set<string>();
   private readonly mirroring = new Map<string, Promise<void>>();
   private readonly receiving = new Map<string, number>();
+  private readonly mentionReplies = new Map<string, Promise<void>>();
+  private mentionOutcome: Promise<void> | undefined;
 
   constructor(private readonly deps: TeamChatBridgeDeps) {}
 
@@ -238,7 +247,10 @@ export class TeamChatBridge {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     // Do not let a blocked reconcileOnce from start() hang process shutdown.
-    await settleWithTimeout(this.reconciling, TEAM_CHAT_STARTUP_SHUTDOWN_MS);
+    await settleWithTimeout(
+      Promise.allSettled([this.reconciling, this.mentionOutcome, ...this.mentionReplies.values()]),
+      TEAM_CHAT_STARTUP_SHUTDOWN_MS,
+    );
   }
 
   async receive(
@@ -921,11 +933,16 @@ export class TeamChatBridge {
       },
       data: { status: "received", engagementReason: null, nextAttemptAt: null },
     });
+    if (this.deps.replyToMention) {
+      await this.dispatchMentionReplies(now);
+      await this.confirmMentionReplies();
+    }
     await this.evaluateAmbient(now);
     const received = await this.deps.prisma.externalMessage.findMany({
       where: {
         status: "received",
         threadMessageId: { not: null },
+        ...(this.deps.replyToMention ? { NOT: { kind: "mention", senderIsBot: false } } : {}),
         OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
         externalConversation: {
           ...this.conversationScope(),
@@ -943,6 +960,7 @@ export class TeamChatBridge {
     const running = await this.deps.prisma.externalMessage.findMany({
       where: {
         status: { in: ["running", "delivering"] },
+        run: { status: { in: ["completed", "failed", "cancelled"] } },
         OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
         externalConversation: {
           ...this.conversationScope(),
@@ -953,13 +971,115 @@ export class TeamChatBridge {
       take: BATCH_SIZE,
     });
     for (const message of running) {
-      if (message.run?.status === "completed") {
-        await this.deliverCompletion(message).catch((error) => this.retry(message, error));
-      } else if (message.run?.status === "failed" || message.run?.status === "cancelled") {
-        await this.deliverFailure(message).catch((error) => this.retry(message, error));
+      const status = message.run?.status;
+      if (status !== "completed" && status !== "failed" && status !== "cancelled") continue;
+      const modeled =
+        this.deps.replyToMention && message.kind === "mention" && !message.senderIsBot;
+      const deliver = async () => {
+        if (status === "completed") await this.deliverCompletion(message);
+        else await this.deliverFailure(message, status);
+      };
+      if (!modeled) await deliver().catch((error) => this.retry(message, error));
+      else if (!this.mentionOutcome && (await this.mentionReceiptSettled(message.id))) {
+        this.mentionOutcome = deliver()
+          .catch((error) => this.retry(message, error))
+          .catch((error) => getLogger().error("group task outcome delivery recovery failed", error))
+          .finally(() => {
+            this.mentionOutcome = undefined;
+          });
       }
     }
     await this.deliverDelegatedReplies(target);
+  }
+
+  private async dispatchMentionReplies(now: Date): Promise<void> {
+    const slots = MENTION_REPLY_SLOTS - this.mentionReplies.size;
+    if (slots <= 0) return;
+    const candidates = await this.deps.prisma.externalMessage.findMany({
+      where: {
+        status: "received",
+        kind: "mention",
+        senderIsBot: false,
+        senderId: { notIn: [...this.mentionReplies.keys()] },
+        threadMessageId: { not: null },
+        OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
+        externalConversation: { ...this.conversationScope() },
+      },
+      include: {
+        externalConversation: { include: { thread: { select: { id: true } } } },
+      },
+      distinct: ["senderId"],
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: slots,
+    });
+    for (const message of candidates) {
+      const pending = this.queue(message)
+        .catch((error) => this.retry(message, error))
+        .catch((error) => getLogger().error("group mention reply recovery failed", error))
+        .finally(() => {
+          this.mentionReplies.delete(message.senderId);
+        });
+      this.mentionReplies.set(message.senderId, pending);
+    }
+  }
+
+  private async confirmMentionReplies(): Promise<void> {
+    const messages = await this.deps.prisma.externalMessage.findMany({
+      where: { status: "responding", externalConversation: { ...this.conversationScope() } },
+      select: { id: true },
+      orderBy: { updatedAt: "asc" },
+      take: BATCH_SIZE,
+    });
+    if (!messages.length) return;
+    const deliveries = await this.deps.prisma.messagingOutbound.findMany({
+      where: { idempotencyKey: { in: messages.map(({ id }) => teamChatMentionReplyKey(id)) } },
+      select: {
+        idempotencyKey: true,
+        providerHandle: true,
+        status: true,
+        nextAttemptAt: true,
+        updatedAt: true,
+      },
+    });
+    const byKey = new Map(deliveries.map((delivery) => [delivery.idempotencyKey, delivery]));
+    for (const { id } of messages) {
+      const delivery = byKey.get(teamChatMentionReplyKey(id));
+      if (delivery?.providerHandle) await this.markDelivered(id, delivery.providerHandle);
+      else if (
+        delivery?.status === "failed" ||
+        (delivery?.status === "sent" &&
+          delivery.updatedAt.getTime() + DELIVERY_RESERVATION_MS <= Date.now())
+      ) {
+        await this.deps.prisma.externalMessage.updateMany({
+          where: { id, status: "responding" },
+          data: { status: "delivery_failed", lastError: "Group reply delivery failed" },
+        });
+      }
+    }
+    if (
+      deliveries.some(
+        ({ status, nextAttemptAt }) =>
+          status === "pending" && (!nextAttemptAt || nextAttemptAt.getTime() <= Date.now()),
+      )
+    ) {
+      await this.deps.jobs.enqueue(messagingDeliverJob());
+    }
+  }
+
+  private async mentionReceiptSettled(id: string): Promise<boolean> {
+    const receipt = await this.deps.prisma.messagingOutbound.findUnique({
+      where: { idempotencyKey: teamChatMentionReplyKey(id) },
+      select: { status: true, providerHandle: true, nextAttemptAt: true, updatedAt: true },
+    });
+    if (!receipt || receipt.providerHandle || receipt.status === "failed") return true;
+    if (receipt.status === "pending") {
+      if (!receipt.nextAttemptAt || receipt.nextAttemptAt.getTime() <= Date.now()) {
+        await this.deps.jobs.enqueue(messagingDeliverJob());
+      }
+      return false;
+    }
+    // A vanished delivery claim cannot indefinitely prevent the final result.
+    return receipt.updatedAt.getTime() + DELIVERY_RESERVATION_MS <= Date.now();
   }
 
   private async deliverDelegatedReplies(target: TargetBot): Promise<void> {
@@ -1237,13 +1357,19 @@ export class TeamChatBridge {
 
   private async queue(message: {
     id: string;
+    kind: string;
     providerEventId: string;
     senderId: string;
     senderName: string;
+    senderIsBot: boolean;
     content: string;
+    createdAt: Date;
+    replyThreadId: string | null;
     batchContext: string | null;
     engagementReason?: string | null;
     externalConversation: {
+      id: string;
+      conversationId: string;
       spaceId: string;
       botId: string;
       userId: string;
@@ -1296,6 +1422,7 @@ export class TeamChatBridge {
     // run so a concurrent wake cannot also deliver for this provider event.
     // Allow null or non-ownership reasons (e.g. ambient judge text); refuse when
     // routing ownership was reasserted by an in-flight wake.
+    const reservation = new Date(Date.now() + QUEUE_RESERVATION_MS);
     const claimed = await this.deps.prisma.externalMessage.updateMany({
       where: {
         id: message.id,
@@ -1318,7 +1445,7 @@ export class TeamChatBridge {
       data: {
         status: "queueing",
         engagementReason: AGENT_OWNERSHIP_REASON,
-        nextAttemptAt: new Date(Date.now() + QUEUE_RESERVATION_MS),
+        nextAttemptAt: reservation,
       },
     });
     if (claimed.count !== 1) return;
@@ -1360,6 +1487,15 @@ export class TeamChatBridge {
         ),
       )
       .slice(-ATTACHMENT_MAX_COUNT);
+    if (
+      message.kind === "mention" &&
+      !message.senderIsBot &&
+      this.target &&
+      this.deps.replyToMention &&
+      (await this.replyToMention(message, this.target, fileBlocks.length > 0, reservation))
+    ) {
+      return;
+    }
     const sent = await this.deps.events.sendUserMessage({
       spaceId: message.externalConversation.spaceId,
       threadId: thread.id,
@@ -1428,10 +1564,86 @@ export class TeamChatBridge {
     await this.deps.jobs.enqueue(runContinueJob(sent.runId));
   }
 
+  private async replyToMention(
+    message: {
+      id: string;
+      createdAt: Date;
+      senderName: string;
+      content: string;
+      replyThreadId: string | null;
+      externalConversation: { id: string; conversationId: string };
+    },
+    bot: TargetBot,
+    hasAttachments: boolean,
+    reservation: Date,
+  ): Promise<boolean> {
+    const replyToMention = this.deps.replyToMention;
+    if (!replyToMention) return false;
+    const key = teamChatMentionReplyKey(message.id);
+    // An existing reply on a row eligible for queueing was a delegation receipt.
+    if (await this.deps.prisma.messagingOutbound.findUnique({ where: { idempotencyKey: key } })) {
+      await this.deps.jobs.enqueue(messagingDeliverJob());
+      return false;
+    }
+    const history = await this.deps.prisma.externalMessage.findMany({
+      where: {
+        externalConversationId: message.externalConversation.id,
+        createdAt: { lt: message.createdAt },
+      },
+      select: { senderName: true, content: true, run: { select: { status: true } } },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: AMBIENT_CONTEXT_MESSAGES,
+    });
+    const reply = await replyToMention({
+      bot,
+      request: { senderName: message.senderName, content: message.content, hasAttachments },
+      history: history.reverse().map(({ senderName, content, run }) => ({
+        senderName,
+        content,
+        runStatus: run?.status ?? null,
+      })),
+    });
+    const answered = reply.action === "answer";
+    const saved = await this.deps.prisma.$transaction(async (tx) => {
+      const updated = await tx.externalMessage.updateMany({
+        where: {
+          id: message.id,
+          status: "queueing",
+          engagementReason: AGENT_OWNERSHIP_REASON,
+          nextAttemptAt: reservation,
+        },
+        data: answered
+          ? { status: "responding", nextAttemptAt: null, lastError: null }
+          : { lastError: null },
+      });
+      if (updated.count !== 1) return false;
+      await tx.messagingOutbound.createMany({
+        data: [
+          {
+            kind: "group",
+            idempotencyKey: key,
+            threadId: resolveMessagingThreadId(
+              message.externalConversation.conversationId,
+              message.replyThreadId,
+            ),
+            body: reply.text,
+          },
+        ],
+        skipDuplicates: true,
+      });
+      return true;
+    });
+    if (saved) await this.deps.jobs.enqueue(messagingDeliverJob());
+    return answered || !saved;
+  }
+
   private async deliverCompletion(message: {
     id: string;
     runId: string | null;
     kind: string;
+    senderName: string;
+    content: string;
+    senderIsBot: boolean;
     replyThreadId: string | null;
     externalConversation: { conversationId: string };
   }): Promise<void> {
@@ -1442,7 +1654,12 @@ export class TeamChatBridge {
       select: { blocks: true },
     });
     const blocks = Array.isArray(response?.blocks) ? (response.blocks as MessageBlock[]) : [];
-    const content = teamChatResponseText(blocks, this.target?.name, message.kind === "ambient");
+    const content =
+      (await this.modelOutcomeIfNeeded(
+        message,
+        "completed_without_reply",
+        teamChatResponseText(blocks, this.target?.name, true),
+      )) ?? teamChatResponseText(blocks, this.target?.name, message.kind === "ambient");
     if (!content) {
       await this.markDelivered(message.id, "silent");
       return;
@@ -1457,24 +1674,55 @@ export class TeamChatBridge {
     });
   }
 
-  private async deliverFailure(message: {
-    id: string;
-    kind: string;
-    replyThreadId: string | null;
-    externalConversation: { conversationId: string };
-  }): Promise<void> {
+  private async deliverFailure(
+    message: {
+      id: string;
+      kind: string;
+      senderName: string;
+      content: string;
+      senderIsBot: boolean;
+      replyThreadId: string | null;
+      externalConversation: { conversationId: string };
+    },
+    outcome: "failed" | "cancelled" = "failed",
+  ): Promise<void> {
     if (message.kind === "ambient") {
       await this.markDelivered(message.id, "silent-failure");
       return;
     }
+    const content =
+      (await this.modelOutcomeIfNeeded(message, outcome, "")) ??
+      `${this.target?.name ?? "The agent"} could not complete that request. Open BotCamp for details.`;
     const reserved = await this.reserveDelivery(message.id);
     if (!reserved) return;
     await this.sendOnce(message.id, {
       conversationId: message.externalConversation.conversationId,
       replyThreadId: message.replyThreadId,
-      content: `${this.target?.name ?? "The agent"} could not complete that request. Open BotCamp for details.`,
+      content,
       idempotencyKey: `external-message:${message.id}:failure`,
     });
+  }
+
+  private async modelOutcomeIfNeeded(
+    message: { kind: string; senderIsBot: boolean; senderName: string; content: string },
+    outcome: NonNullable<TeamChatMentionInput["outcome"]>,
+    written: string,
+  ): Promise<string | undefined> {
+    if (written) return written;
+    if (
+      !this.deps.replyToMention ||
+      !this.target ||
+      message.kind !== "mention" ||
+      message.senderIsBot
+    )
+      return undefined;
+    const reply = await this.deps.replyToMention({
+      bot: this.target,
+      request: { senderName: message.senderName, content: message.content, hasAttachments: false },
+      history: [],
+      outcome,
+    });
+    return reply.text;
   }
 
   /**
